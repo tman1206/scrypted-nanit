@@ -121,6 +121,8 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
     // WebSocket connections per camera
     private wsConnections = new Map<string, WebSocket>();
     private wsReconnectTimers = new Map<string, NodeJS.Timeout>();
+    private wsReconnectAttempts = new Map<string, number>();
+    private lastTokenVerified = 0;
     private streamingActive = new Map<string, boolean>();
     private lastStreamActivity = new Map<string, number>();
     private streamHealthCheckInterval: NodeJS.Timeout;
@@ -335,6 +337,10 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
 
         // Check if current token is still valid
         if (this.access_token && expiration > Date.now()) {
+            // Skip the network check if the token was verified recently
+            if (Date.now() - this.lastTokenVerified < 5 * 60 * 1000) {
+                return;
+            }
             log.d("Access token exists and is not expired, verifying...");
             
             const authenticatedConfig: AxiosRequestConfig = {
@@ -358,6 +364,7 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
                     throw new Error("Exceeded fail count");
                 } else {
                     this.failedCount = 0;
+                    this.lastTokenVerified = Date.now();
                     log.d("Token verified successfully");
                     return;
                 }
@@ -620,9 +627,17 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
 
     private async connectWebSocket(babyUid: string, cameraUid: string): Promise<void> {
         return new Promise((resolve, reject) => {
-            // Close existing connection if any
+            // Cancel any pending reconnect; this call replaces it
+            const pending = this.wsReconnectTimers.get(babyUid);
+            if (pending) {
+                clearTimeout(pending);
+                this.wsReconnectTimers.delete(babyUid);
+            }
+
+            // Close existing connection if any (mark it so its close handler does not schedule a reconnect)
             const existingWs = this.wsConnections.get(babyUid);
             if (existingWs) {
+                (existingWs as any).replaced = true;
                 existingWs.close();
             }
 
@@ -636,6 +651,7 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
             let resolved = false;
 
             ws.on('open', () => {
+                this.wsReconnectAttempts.set(babyUid, 0);
                 log.i(`WebSocket connected for ${babyUid}`);
                 this.wsConnections.set(babyUid, ws);
 
@@ -727,6 +743,11 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
                 log.e(`WebSocket error for ${babyUid}: ` + error.message);
                 log.d(`WebSocket URL: ${wsUrl}`);
                 log.d(`Access token length: ${this.access_token?.length || 0}`);
+                if (/401/.test(error.message)) {
+                    // Token rejected: force a refresh on the next tryLogin
+                    this.lastTokenVerified = 0;
+                    this.settingsStorage.putSetting("expiration", 0);
+                }
                 if (!resolved) {
                     resolved = true;
                     reject(error);
@@ -738,13 +759,31 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
                 this.wsConnections.delete(babyUid);
                 this.streamingActive.set(babyUid, false);
 
-                // Attempt to reconnect after 30 seconds
-                const timer = setTimeout(() => {
-                    log.i(`Reconnecting WebSocket for ${babyUid}...`);
-                    this.connectWebSocket(babyUid, cameraUid).catch(err => {
+                // A replaced socket must not schedule a reconnect, and only one timer may be pending
+                if ((ws as any).replaced || this.wsReconnectTimers.has(babyUid)) {
+                    return;
+                }
+
+                // Back off 30s, 1m, 2m, 5m, 5m... and give up after 8 consecutive failures
+                const attempts = this.wsReconnectAttempts.get(babyUid) ?? 0;
+                if (attempts >= 8) {
+                    log.e(`Giving up reconnecting WebSocket for ${babyUid} after ${attempts} attempts; request a stream to retry`);
+                    this.wsReconnectAttempts.set(babyUid, 0);
+                    return;
+                }
+                this.wsReconnectAttempts.set(babyUid, attempts + 1);
+                const delay = [30000, 60000, 120000, 300000][Math.min(attempts, 3)];
+
+                const timer = setTimeout(async () => {
+                    this.wsReconnectTimers.delete(babyUid);
+                    log.i(`Reconnecting WebSocket for ${babyUid} (attempt ${attempts + 1})...`);
+                    try {
+                        await this.tryLogin(); // refresh the token before reconnecting
+                        await this.connectWebSocket(babyUid, cameraUid);
+                    } catch (err) {
                         log.e(`Failed to reconnect WebSocket for ${babyUid}: ` + err.message);
-                    });
-                }, 30000);
+                    }
+                }, delay);
 
                 this.wsReconnectTimers.set(babyUid, timer);
             });
